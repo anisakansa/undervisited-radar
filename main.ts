@@ -1,165 +1,128 @@
 // Undervisited Radar — rank the next Roblox breakout.
 //
-// Model: a log-gain forecaster fitted by least squares on the 12 public
-// practice snapshots (outcomes known). For every eligible game (< 25,000
-// visits) we predict log(gain over the next 30 days) from its 14-day
-// trajectory, retention signals and the platform drift of the week, then
-// rank by predicted log-gain minus log(visits still needed to reach
-// 100,000). Picks adapt to the week kind, read off the platform drift of
-// the established games (>= 25,000 visits, visible but never pickable):
-//   drift < -7%   -> a no-breakout week: answer [] (the only passing answer)
-//   drift > 20%   -> viral week: 10 picks, launches included
-//   drift > 2%    -> normal week: 5 picks, launches excluded
-//   otherwise     -> quiet week: 2 picks, launches excluded
-// Games released <= 3 days ago are excluded outside viral weeks: with one
-// or two days of history their growth estimate is noise, and in quiet /
-// normal practice weeks they almost never break out, while in viral weeks
-// they often do.
-//
-// Everything is deterministic: plain arithmetic, no randomness, no clock,
-// no network. Runs in well under 0.5 s on a 340-game snapshot.
+// Approach (fitted + validated on the 12 public practice snapshots):
+// for each eligible game (visits < 25,000) project its visits 30 days out
+// from its own recent trajectory, then rank by projected total visits.
+//   - level: geometric mean of the median of the last 3 daily visits and
+//     the level implied by the 14-day log-trend (a one-day spike inflates
+//     the median but not the trend, so the mix discounts spikes);
+//   - sustained rate: mean of the 14-day and 7-day log-slopes, capped at
+//     +12%/day and floored at -5%/day (explosive young launches do not
+//     sustain their snapshot slope);
+//   - gap discount: when the 7-day slope far exceeds the 14-day slope the
+//     recent level is a fading spike — shrink the level;
+//   - spike discount: a single huge day vs the 14-day mean shrinks level;
+//   - young-game shrink: very young games' slopes are noisy — shrink the
+//     projected gain for small days_since_release;
+//   - 30-day gain = level * ((1+rate)^30 - 1) / rate.
+// Platform drift (median half-vs-half change of established games'
+// daily visits, visits >= 25,000) sets the pick count adaptively:
+// drift < -10% -> [] (a no-breakout week: only an empty list scores),
+// drift > 20% -> 10 picks (viral), > 2% -> 5 picks, else 2 picks.
+// Games launched <= 3 days ago are excluded outside a viral week.
+// No wall-clock, no randomness, no network: two runs are byte-identical.
 
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 
-// Fitted weights (intercept first) for the 14 features below, from an
-// ordinary-least-squares fit of log(30-day gain + 100) on the 12 practice
-// snapshots. Features, in order:
-//   logL, lsShrunk, ls7, fav, sess, logDays, logTrend, logSpike, drift,
-//   lastDay, young, youngDrift, lsDrift, nNz
-const W = [
-  3.834432, -0.100672, 6.648989, -3.212039, 2.059438, 0.007069, -0.126359,
-  -0.250443, -0.676772, 0.214149, 0.970709, 0.154279, 0.243798, 5.5911,
-  0.057781,
-];
-
-interface Game {
+type Game = {
   id: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
-}
+};
 
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
+function median(a: number[]): number {
+  const s = [...a].sort((x, y) => x - y);
   const n = s.length;
-  if (n === 0) return 0;
-  return n % 2 === 1 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
 }
 
-function mean(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  let s = 0;
-  for (const x of xs) s += x;
-  return s / xs.length;
-}
-
-function clamp(x: number, lo: number, hi: number): number {
-  return x < lo ? lo : x > hi ? hi : x;
-}
-
-// Log-slope of log(daily + 1) against day index over the given points.
-function logSlope(points: [number, number][]): number {
-  if (points.length < 2) return 0;
-  const mx = mean(points.map((p) => p[0]));
-  const my = mean(points.map((p) => p[1]));
-  let sxx = 0;
-  let sxy = 0;
-  for (const [x, y] of points) {
-    sxx += (x - mx) * (x - mx);
-    sxy += (x - mx) * (y - my);
+// OLS slope + intercept of y on x.
+function linreg(xs: number[], ys: number[]): { a: number; b: number } {
+  const n = xs.length;
+  const mx = xs.reduce((p, c) => p + c, 0) / n;
+  const my = ys.reduce((p, c) => p + c, 0) / n;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < n; i++) {
+    num += (xs[i] - mx) * (ys[i] - my);
+    den += (xs[i] - mx) * (xs[i] - mx);
   }
-  return sxx === 0 ? 0 : sxy / sxx;
+  const b = den === 0 ? 0 : num / den;
+  return { a: my - b * mx, b };
 }
 
-function features(g: Game, drift: number): number[] {
-  const d = g.daily_visits;
-  const nzIdx: number[] = [];
-  for (let i = 0; i < d.length; i++) if (d[i] > 0) nzIdx.push(i);
-  const nz = nzIdx.map((i) => d[i]);
-  const tail = nz.slice(-3);
-  const level = median(tail);
-  const pts: [number, number][] = nzIdx.map((i) => [i, Math.log(d[i] + 1)]);
-  const ls = logSlope(pts);
-  const ls7 = logSlope(pts.slice(-7));
-  const prev = nz.slice(-6, -3);
-  const trend = prev.length > 0 ? median(tail) / Math.max(1, median(prev)) : 1;
-  const spike = nz.length > 0 ? Math.max(...nz) / Math.max(1, level) : 1;
-  const young = g.days_since_release <= 3 ? 1 : 0;
-  const lsShrunk = ls * (nz.length / (nz.length + 2));
-  return [
-    Math.log(level + 1),
-    clamp(lsShrunk, -0.1, 0.4),
-    clamp(ls7, -0.1, 0.4),
-    g.favorites / Math.max(1, g.visits),
-    g.avg_session_min,
-    Math.log(Math.max(1, g.days_since_release)),
-    Math.log(clamp(trend, 0.05, 20)),
-    Math.log(Math.max(1, spike)),
-    drift,
-    Math.log(d[d.length - 1] + 1),
-    young,
-    young * drift,
-    ls * drift,
-    nz.length,
-  ];
+function geomSum(rate: number, days: number): number {
+  if (Math.abs(rate) < 1e-9) return days;
+  return (Math.pow(1 + rate, days) - 1) / rate;
 }
 
 function main(): void {
-  const inDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  const files = fs.readdirSync(inDir).filter((f) => f.endsWith(".in"));
-  if (files.length === 0) return;
-  files.sort();
-  const inFile = files[0];
+  const inDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const files = readdirSync(inDir).filter((f) => f.endsWith('.in'));
+  if (files.length === 0) process.exit(1);
+  const inFile = files.sort()[0];
   const id = inFile.slice(0, -3);
-  const snap = JSON.parse(
-    fs.readFileSync(path.join(inDir, inFile), "utf8"),
-  ) as { games: Game[] };
-  const games = snap.games ?? [];
+  const snap = JSON.parse(readFileSync(join(inDir, inFile), 'utf8'));
+  const games: Game[] = Array.isArray(snap.games) ? snap.games : [];
 
-  // Platform drift from the established games (never pickable).
-  const est = games.filter((g) => g.visits >= 25000);
+  // Platform drift from established games (not pickable, but visible).
+  const est = games.filter(
+    (g) => g.visits >= 25000 && Array.isArray(g.daily_visits) && g.daily_visits.length >= 4,
+  );
   let drift = 0;
   if (est.length > 0) {
-    const first = mean(
-      est.map((g) => mean(g.daily_visits.slice(0, 3))),
-    );
-    const last = mean(
-      est.map((g) => mean(g.daily_visits.slice(-3))),
-    );
-    drift = (last - first) / Math.max(1, first);
-  }
-
-  let ranked: string[] = [];
-  if (drift >= -0.07) {
-    const viral = drift > 0.2;
-    const nPick = viral ? 10 : drift > 0.02 ? 5 : 2;
-    const scored: { id: string; s: number; days: number }[] = [];
-    for (const g of games) {
-      if (g.visits >= 25000) continue;
-      const f = features(g, drift);
-      let mu = W[0];
-      for (let i = 0; i < f.length; i++) mu += W[i + 1] * f[i];
-      const need = Math.max(1, 100000 - g.visits);
-      scored.push({ id: g.id, s: mu - Math.log(need), days: g.days_since_release });
-    }
-    scored.sort((a, b) => {
-      if (b.s !== a.s) return b.s - a.s;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    const rs = est.map((g) => {
+      const d = g.daily_visits;
+      const h = Math.floor(d.length / 2);
+      const first = d.slice(0, h).reduce((p, c) => p + c, 0);
+      const second = d.slice(h).reduce((p, c) => p + c, 0);
+      return first > 0 ? second / first - 1 : 0;
     });
-    const pool = viral ? scored : scored.filter((r) => r.days > 3);
-    ranked = pool.slice(0, nPick).map((r) => r.id);
+    drift = median(rs);
   }
 
-  fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(outDir, id + ".out"),
-    JSON.stringify({ ranked }) + "\n",
-    "utf8",
-  );
+  const nPick = drift < -0.1 ? 0 : drift > 0.2 ? 10 : drift > 0.02 ? 5 : 2;
+  const viral = drift > 0.2;
+
+  const scored: { id: string; total: number }[] = [];
+  for (const g of games) {
+    if (typeof g.id !== 'string' || !(g.visits < 25000)) continue;
+    if (g.days_since_release <= 3 && !viral) continue;
+    const d = Array.isArray(g.daily_visits) ? g.daily_visits : [];
+    if (d.length === 0) continue;
+    const m = Math.min(Math.max(1, g.days_since_release | 0), d.length);
+    const act = d.slice(d.length - m);
+    const med3 = median(act.slice(-3));
+    const lg = act.map((v) => Math.log(v + 1));
+    const idx = act.map((_, i) => i);
+    const r14 = linreg(idx, lg);
+    const tail = Math.min(7, act.length);
+    const r7 = linreg(idx.slice(-tail), lg.slice(-tail));
+    const trend = Math.exp(r14.a + r14.b * (act.length - 1));
+    const mean = act.reduce((p, c) => p + c, 0) / act.length;
+    const mx = Math.max(...act);
+    const spike = Math.log(mx / (mean + 1) + 1e-9);
+
+    const rate = Math.max(-0.05, Math.min(0.12, (r14.b + r7.b) / 2));
+    let level = Math.exp(
+      0.5 * Math.log(Math.max(1, med3)) + 0.5 * Math.log(Math.max(1, trend)),
+    );
+    level *= Math.exp(-3 * Math.max(0, r7.b - r14.b));
+    level *= Math.exp(-0.5 * Math.max(0, spike - 0.7));
+    let gain = level * geomSum(rate, 30);
+    gain *= 1 - 0.5 * Math.exp(-Math.max(1, g.days_since_release) / 7);
+    scored.push({ id: g.id, total: g.visits + gain });
+  }
+
+  scored.sort((a, b) => b.total - a.total || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const ranked = scored.slice(0, nPick).map((s) => s.id);
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, id + '.out'), JSON.stringify({ ranked }) + '\n', 'utf8');
 }
 
 main();

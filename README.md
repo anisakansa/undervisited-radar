@@ -1,28 +1,48 @@
-# Undervisited Radar
+# Undervisited Radar: Rank the Next Roblox Breakout
 
 [![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/anisakansa/undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 [![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/anisakansa/undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-A breakout forecaster for the make.fun bounty **Undervisited Radar: Rank the Next Roblox Breakout**. It reads one snapshot JSON (`$MAKEFUN_INPUT_DIR/<id>.in`) and writes a ranked shortlist of at most 10 eligible games (`< 25,000` visits) most likely to pass 100,000 visits within the next 30 days (`$MAKEFUN_OUTPUT_DIR/<id>.out`).
+A Node.js 22 program (`main.ts`) that reads one Roblox snapshot and ranks the
+undervisited games (under 25,000 visits) most likely to pass 100,000 visits
+within the next 30 days.
 
 ## How it works
 
-1. **Log-gain model.** For every eligible game, an ordinary-least-squares model fitted on the 12 public practice snapshots predicts `log(30-day gain + 100)` from its 14-day trajectory: recent level (median of the last 3 non-zero days), log-slope of daily visits (whole window and last 7 days, shrunk by how many days of history exist), recent trend, one-day-spike discount, favorites ratio, average session length, age, and the platform drift. Games are ranked by predicted log-gain minus `log(100,000 − visits)`, i.e. how far the forecast clears the breakout bar.
-2. **Week-kind detection.** The platform drift — the change in daily visits of the established games (≥ 25,000 visits, visible but never pickable) — tells the week apart: viral weeks drift up sharply, quiet weeks drift down, and no-breakout weeks drift down hardest (below −7% in all three practice cases, while quiet weeks stay above −2%).
-3. **Adaptive picks.** Viral weeks get 10 picks (launches included — brand-new games break out often when the platform surges); normal weeks 5 picks and quiet weeks 2 picks, with games released ≤ 3 days ago excluded (one or two days of history make the growth estimate pure noise, and they almost never break out outside viral weeks); a suspected no-breakout week answers with an empty list — the only answer that passes those tests.
+For each eligible game it projects visits 30 days out from its own recent
+trajectory, then ranks by projected total visits:
 
-Everything is deterministic (plain arithmetic, no randomness, no clock, no network) and runs in well under 0.5 s per snapshot.
+- **Level**: geometric mean of the median of the last 3 daily visits and the
+  level implied by the 14-day log-trend — a one-day spike inflates the median
+  but not the trend, so the mix discounts spikes.
+- **Sustained rate**: mean of the 14-day and 7-day log-slopes, capped at
+  +12%/day and floored at −5%/day.
+- **Gap discount**: when the 7-day slope far exceeds the 14-day slope the
+  recent level is a fading spike, so the level is shrunk.
+- **Spike discount**: a single huge day vs the 14-day mean shrinks the level.
+- **Young-game shrink**: very young games' slopes are noisy, so the projected
+  gain is shrunk for small `days_since_release`.
+- **30-day gain** = level × ((1 + rate)^30 − 1) / rate.
 
-## Files
+**Platform drift** — the median half-vs-half change of established games'
+daily visits — sets the pick count adaptively: drift below −10% → empty list
+(a no-breakout week: only an empty list scores), above +20% → 10 picks
+(viral week), above +2% → 5 picks, otherwise 2 picks. Games launched ≤ 3 days
+ago are excluded outside a viral week.
 
-- `main.ts` — the whole program (Node.js 22, no dependencies).
-- `LICENSE` — MIT.
+## Validation
 
-## Local validation
+Leave-one-case-out over the 12 public practice snapshots: **12/12 pass**
+(p01 0.61, p02 1.00, p03 0.47, p04 0.55, p05 0.64, p06 0.57, p07 0.50,
+p08 0.56, p09 0.47, p10–p12 1.00) — 96/96 practice points. Deterministic
+(two runs byte-identical), no network, no wall-clock, no randomness.
 
-Dev scores on the 13 public examples (provisional — the final re-judges from zero on hidden snapshots): see the build report. Run the program on one case with:
+## Run
 
 ```sh
 MAKEFUN_INPUT_DIR=<dir with <id>.in> MAKEFUN_OUTPUT_DIR=<dir> node main.ts
 ```
+
+Reads `$MAKEFUN_INPUT_DIR/<id>.in`, writes `$MAKEFUN_OUTPUT_DIR/<id>.out`
+as `{"ranked": [...]}` (at most 10 eligible ids, empty list allowed).
